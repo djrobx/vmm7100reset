@@ -24,19 +24,9 @@ enum VMM7100 {
                                                                              0xC2, 0x44, 0xE8, 0x58, 0x10, 0x9C, 0x11, 0xD4,
                                                                              0x91, 0xD4, 0x00, 0x50, 0xE4, 0xC6, 0x42, 0x6F)
 
-  static let kIOUSBInterfaceUserClientTypeID: CFUUID = CFUUIDGetConstantUUIDWithBytes(kCFAllocatorDefault,
-                                                                                      0x2D, 0x97, 0x86, 0xC6, 0x9E, 0xF3, 0x11, 0xD4,
-                                                                                      0xAD, 0x51, 0x00, 0x0A, 0x27, 0x05, 0x28, 0x61)
-
-  // From IOUSBLib.h as #define
-
   static let kIOUSBDeviceInterfaceID: CFUUID = CFUUIDGetConstantUUIDWithBytes(kCFAllocatorDefault,
                                                                               0x5C, 0x81, 0x87, 0xD0, 0x9E, 0xF3, 0x11, 0xD4,
                                                                               0x8B, 0x45, 0x00, 0x0A, 0x27, 0x05, 0x28, 0x61)
-
-  static let kIOUSBInterfaceInterfaceID: CFUUID = CFUUIDGetConstantUUIDWithBytes(kCFAllocatorDefault,
-                                                                                 0x73, 0xC9, 0x7A, 0xE8, 0x9E, 0xF3, 0x11, 0xD4,
-                                                                                 0xB1, 0xD0, 0x00, 0x0A, 0x27, 0x05, 0x28, 0x61)
 
   // VMM7100 device identifiers
 
@@ -135,63 +125,59 @@ enum VMM7100 {
     return (device: device, deviceInterface: deviceInterface)
   }
 
-  static func getNextInterface(interfaceIterator: inout io_iterator_t, device: UnsafeMutablePointer<UnsafeMutablePointer<IOUSBDeviceInterface>?>?, deviceInterface: IOUSBDeviceInterface) -> (interface: UnsafeMutablePointer<UnsafeMutablePointer<IOUSBInterfaceInterface>?>?, interfaceInterface: IOUSBInterfaceInterface)? {
-    var interfacePlugin: UnsafeMutablePointer<UnsafeMutablePointer<IOCFPlugInInterface>?>?
-    var interface: UnsafeMutablePointer<UnsafeMutablePointer<IOUSBInterfaceInterface>?>?
-    var score: Int32 = 0
-
-    var interfaceRequest = IOUSBFindInterfaceRequest()
-    interfaceRequest.bInterfaceClass = UInt16(kIOUSBFindInterfaceDontCare)
-    interfaceRequest.bInterfaceSubClass = UInt16(kIOUSBFindInterfaceDontCare)
-    interfaceRequest.bInterfaceProtocol = UInt16(kIOUSBFindInterfaceDontCare)
-    interfaceRequest.bAlternateSetting = UInt16(kIOUSBFindInterfaceDontCare)
-
-    let createInterfaceIteratorReturn = deviceInterface.CreateInterfaceIterator(device, &interfaceRequest, &interfaceIterator)
-    guard createInterfaceIteratorReturn == kIOReturnSuccess else {
-      print("VMM7100 - Unable to create interface iterator for interface")
-      return nil
+  static func openDevice(device: UnsafeMutablePointer<UnsafeMutablePointer<IOUSBDeviceInterface>?>?, deviceInterface: IOUSBDeviceInterface) -> Bool {
+    var deviceOpenReturn = deviceInterface.USBDeviceOpen(device)
+    if deviceOpenReturn == kIOReturnExclusiveAccess {
+      print("VMM7100 - Device busy, trying seize open")
+      deviceOpenReturn = deviceInterface.USBDeviceOpenSeize(device)
     }
 
-    let interfaceObject = IOIteratorNext(interfaceIterator)
-    defer {
-      IOObjectRelease(interfaceObject)
-    }
-    let createPlugInInterfaceForServiceInterfaceReturn = IOCreatePlugInInterfaceForService(interfaceObject, kIOUSBInterfaceUserClientTypeID, kIOCFPlugInInterfaceID, &interfacePlugin, &score)
-    guard createPlugInInterfaceForServiceInterfaceReturn == kIOReturnSuccess else {
-      print("VMM7100 - Unable to create plugin interface for interface", createPlugInInterfaceForServiceInterfaceReturn)
-      return nil
-    }
-    defer {
-      IODestroyPlugInInterface(interfacePlugin)
-    }
-    guard let interfacePluginInterface = interfacePlugin?.pointee?.pointee else {
-      print("VMM7100 - Unable to get plugin interface for interface")
-      return nil
-    }
-    let interfaceQueryInterfaceReturn = withUnsafeMutablePointer(to: &interface) {
-      $0.withMemoryRebound(to: LPVOID?.self, capacity: 1) {
-        interfacePluginInterface.QueryInterface(
-          interfacePlugin,
-          CFUUIDGetUUIDBytes(kIOUSBInterfaceInterfaceID),
-          $0
-        )
-      }
-    }
-    guard interfaceQueryInterfaceReturn == kIOReturnSuccess, let interfaceInterface = interface?.pointee?.pointee else {
-      print("VMM7100 - Unable to get or query device interface")
-      return nil
-    }
-    let interfaceOpenReturn = interfaceInterface.USBInterfaceOpen(interface)
-    guard interfaceOpenReturn == kIOReturnSuccess else {
-      if interfaceOpenReturn == kIOReturnExclusiveAccess {
-        print("VMM7100 - Unable to gain access")
+    guard deviceOpenReturn == kIOReturnSuccess else {
+      if deviceOpenReturn == kIOReturnExclusiveAccess {
+        print("VMM7100 - Unable to gain device access")
       } else {
-        print("VMM7100 - Unable to open device")
+        print("VMM7100 - Unable to open device", deviceOpenReturn)
       }
-      return nil
+      return false
     }
 
-    return (interface: interface, interfaceInterface: interfaceInterface)
+    return true
+  }
+
+  static func resetDevice(device: UnsafeMutablePointer<UnsafeMutablePointer<IOUSBDeviceInterface>?>?, deviceInterface: IOUSBDeviceInterface) -> Bool {
+    guard openDevice(device: device, deviceInterface: deviceInterface) else {
+      return false
+    }
+    defer {
+      _ = deviceInterface.USBDeviceClose(device)
+    }
+
+    var i = 1
+    for data in Self.resetDataPackets {
+      sleep(i == 1 ? 0 : 1)
+      let dataPtr = UnsafeMutableRawPointer.allocate(byteCount: data.count, alignment: 1)
+      defer {
+        dataPtr.deallocate()
+      }
+      dataPtr.copyMemory(from: data, byteCount: data.count)
+      var request = IOUSBDevRequest(
+        bmRequestType: 0x21,
+        bRequest: 0x9,
+        wValue: 0x0201,
+        wIndex: 0,
+        wLength: UInt16(data.count - 1),
+        pData: dataPtr,
+        wLenDone: 0
+      )
+      let deviceRequestReturn = deviceInterface.DeviceRequest(device, &request)
+      guard deviceRequestReturn == kIOReturnSuccess else {
+        print("VMM7100 - Unable to send device request \(i)", deviceRequestReturn)
+        return false
+      }
+      i += 1
+    }
+
+    return true
   }
 
   static func reset() -> Bool {
@@ -205,39 +191,10 @@ enum VMM7100 {
       defer {
         _ = deviceInterface.Release(device)
       }
-      var interfaceIterator = io_iterator_t()
-      defer {
-        IOObjectRelease(interfaceIterator)
-      }
-      if let (interface, interfaceInterface) = getNextInterface(interfaceIterator: &interfaceIterator, device: device, deviceInterface: deviceInterface) {
-        defer {
-          _ = interfaceInterface.Release(interface)
-        }
-        var i = 1
-        for data in Self.resetDataPackets {
-          sleep(i == 1 ? 0 : 1)
-          let dataPtr = UnsafeMutableRawPointer.allocate(byteCount: data.count, alignment: 1)
-          defer {
-            dataPtr.deallocate()
-          }
-          dataPtr.copyMemory(from: data, byteCount: data.count)
-          var request = IOUSBDevRequest(
-            bmRequestType: 0x21,
-            bRequest: 0x9,
-            wValue: 0x0201,
-            wIndex: 0,
-            wLength: UInt16(data.count - 1),
-            pData: dataPtr,
-            wLenDone: 0
-          )
-          let controlRequestReturn = interfaceInterface.ControlRequest(interface, 0, &request)
-          guard controlRequestReturn == kIOReturnSuccess else {
-            print("VMM7100 - Unable to send control request \(i)")
-            continue deviceWhile
-          }
-          i += 1
-        }
+      if resetDevice(device: device, deviceInterface: deviceInterface) {
         success = true
+      } else {
+        continue deviceWhile
       }
     }
     return success
